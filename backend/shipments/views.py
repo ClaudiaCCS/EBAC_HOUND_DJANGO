@@ -1,83 +1,113 @@
 
-from rest_framework import generics
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+
+from rest_framework import viewsets, status
 from rest_framework.response import Response
-from rest_framework import status
 
-from .models import Guide, HistoryEntry
-from .serializers import GuideSerializer
+from .models import Guia, Estatus
+from .serializers import GuiaSerializer
 
 
-class GuideListCreateView(generics.ListCreateAPIView):
-    queryset = Guide.objects.all().order_by('-id')
-    serializer_class = GuideSerializer
 
+# Transiciones permitidas entre estados
+TRANSICIONES_PERMITIDAS = {
+    "Pendiente": ["Cancelada", "En tránsito"],
+    "En tránsito": ["Cancelada", "Entregada"],
+    "Cancelada": [],
+    "Entregada": [],
+}
+
+
+class GuiaViewSet(viewsets.ModelViewSet):
+
+    queryset = Guia.objects.all().order_by('-id')
+    serializer_class = GuiaSerializer
+
+    # Crear una guía y registrar su estado inicial
+    @transaction.atomic
     def perform_create(self, serializer):
-        guide = serializer.save(estado=1)
 
-        # Registrar el estatus inicial en el historial
-        HistoryEntry.objects.create(
-            guia=guide,
-            estado=1
+        guide = serializer.save(currentStatus="Pendiente")
+
+        Estatus.objects.create(
+            guideId=guide,
+            status="Pendiente",
+            updatedBy="Sistema"
         )
 
-
-class GuideDetailView(generics.RetrieveAPIView):
-    queryset = Guide.objects.all()
-    serializer_class = GuideSerializer
-
-
-class GuideStatusUpdateView(generics.UpdateAPIView):
-    queryset = Guide.objects.all()
-    serializer_class = GuideSerializer
-    http_method_names = ['patch', 'options']
-
-    transiciones_permitidas = {
-        0: [],
-        1: [0, 2],
-        2: [0, 3],
-        3: [],
-    }
-
+    # Actualizar una guía
     def update(self, request, *args, **kwargs):
-        guide = self.get_object()
-        nuevo_estado = request.data.get('estado')
 
-        if nuevo_estado is None:
-            return Response(
-                {'error': 'Debes proporcionar un nuevo estatus.'},
-                status=status.HTTP_400_BAD_REQUEST
+        partial = kwargs.pop('partial', False)
+
+        with transaction.atomic():
+
+            # Obtener y bloquear la guía durante la actualización
+            guide = get_object_or_404(
+                self.get_queryset().select_for_update(),
+                pk=kwargs.get('pk')
             )
 
-        try:
-            nuevo_estado = int(nuevo_estado)
-        except (ValueError, TypeError):
-            return Response(
-                {'error': 'El estatus debe ser un número válido.'},
-                status=status.HTTP_400_BAD_REQUEST
+            serializer = self.get_serializer(
+                guide,
+                data=request.data,
+                partial=partial
             )
 
-        if nuevo_estado not in dict(Guide.ESTADOS):
-            return Response(
-                {'error': 'El estatus proporcionado no existe.'},
-                status=status.HTTP_400_BAD_REQUEST
+            serializer.is_valid(raise_exception=True)
+
+            nuevo_estado = serializer.validated_data.get(
+                'currentStatus'
             )
 
-        if nuevo_estado not in self.transiciones_permitidas[guide.estado]:
-            return Response(
-                {'error': 'La transición de estatus no está permitida.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            # Validar únicamente cuando se solicita cambiar el estado
+            if nuevo_estado is not None and nuevo_estado != guide.currentStatus:
 
-        guide.estado = nuevo_estado
-        guide.save(update_fields=['estado'])
+                if nuevo_estado not in TRANSICIONES_PERMITIDAS:
+                    return Response(
+                        {'error': 'El estatus proporcionado no existe.'},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
 
-        HistoryEntry.objects.create(
-            guia=guide,
-            estado=nuevo_estado
-        )
+                estados_permitidos = TRANSICIONES_PERMITIDAS[
+                    guide.currentStatus
+                ]
+
+                if nuevo_estado not in estados_permitidos:
+                    return Response(
+                        {
+                            'error':
+                            'La transición de estatus no está permitida.'
+                        },
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+
+                updated_by = request.data.get('updatedBy') or 'Sistema'
+
+                if not isinstance(updated_by, str) or len(updated_by) > 20:
+                    return Response(
+                        {
+                            'error':
+                            'El campo updatedBy no puede superar 20 caracteres.'
+                        },
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+
+                # Guardar la guía y su historial en una sola transacción
+                guide = serializer.save()
+
+                Estatus.objects.create(
+                    guideId=guide,
+                    status=nuevo_estado,
+                    updatedBy=updated_by
+                )
+
+            else:
+                # Actualizar otros datos sin modificar el historial
+                guide = serializer.save()
 
         return Response(
-            GuideSerializer(guide).data,
+            GuiaSerializer(guide).data,
             status=status.HTTP_200_OK
         )
-
